@@ -2,6 +2,7 @@
 using System.Data;
 using System.Globalization;
 using System.Windows.Forms;
+using System.ComponentModel;
 
 namespace PersonalExpenseTracker
 {
@@ -14,6 +15,14 @@ namespace PersonalExpenseTracker
         public Form1()
         {
             InitializeComponent();
+            this.Load += Form1_Load;
+        }
+
+        private void Form1_Load(object sender, EventArgs e)
+        {
+            // Skip runtime initialization when in designer
+            if (LicenseManager.UsageMode == LicenseUsageMode.Designtime)
+                return;
 
             try
             {
@@ -28,6 +37,34 @@ namespace PersonalExpenseTracker
             ShowLogin();
             lblCurrentUser.Text = "User: " + currentUser + " (" + currentRole + ")";
             LoadExpenses();
+
+            // Manage Users button is defined in the designer; do not create a runtime duplicate here.
+        }
+
+        private void BtnManageUsers_Click(object sender, EventArgs e)
+        {
+            using (var um = new UserManagementForm())
+            {
+                var res = um.ShowDialog();
+                if (res == DialogResult.OK && um.SelectedUsername != null)
+                {
+                    // Switch to selected user
+                    currentUser = um.SelectedUsername;
+                    currentRole = um.SelectedUserRole ?? "user";
+                    lblCurrentUser.Text = "User: " + currentUser + " (" + currentRole + ")";
+                }
+
+                // If current user was deleted while managing users, fall back to Guest
+                var uid = Database.GetUserId(currentUser);
+                if (uid == null)
+                {
+                    currentUser = "Guest";
+                    currentRole = "guest";
+                    lblCurrentUser.Text = "User: (not signed in)";
+                }
+
+                LoadExpenses();
+            }
         }
 
         private void ShowLogin()
@@ -50,7 +87,16 @@ namespace PersonalExpenseTracker
                 using (var conn = Database.CreateConnection())
                 using (var cmd = conn.CreateCommand())
                 {
-                    cmd.CommandText = "SELECT Id, Date, Category, Amount, Description FROM Expenses ORDER BY Date DESC";
+                    if (string.Equals(currentRole, "admin", StringComparison.OrdinalIgnoreCase))
+                    {
+                        cmd.CommandText = "SELECT Id, Date, Category, Amount, Description FROM Expenses ORDER BY Date DESC";
+                    }
+                    else
+                    {
+                        var uid = Database.GetUserId(currentUser);
+                        cmd.CommandText = "SELECT Id, Date, Category, Amount, Description FROM Expenses WHERE UserId = @uid ORDER BY Date DESC";
+                        var p = cmd.CreateParameter(); p.ParameterName = "@uid"; p.Value = (object)uid ?? DBNull.Value; cmd.Parameters.Add(p);
+                    }
                     conn.Open();
                     using (var reader = cmd.ExecuteReader())
                     {
@@ -95,14 +141,16 @@ namespace PersonalExpenseTracker
 
             try
             {
+                var uid = Database.GetUserId(currentUser);
                 using (var conn = Database.CreateConnection())
                 using (var cmd = conn.CreateCommand())
                 {
-                    cmd.CommandText = "INSERT INTO Expenses (Date,Category,Amount,Description) VALUES (@Date,@Category,@Amount,@Description)";
+                    cmd.CommandText = "INSERT INTO Expenses (Date,Category,Amount,Description,UserId) VALUES (@Date,@Category,@Amount,@Description,@UserId)";
                     var p1 = cmd.CreateParameter(); p1.ParameterName = "@Date"; p1.Value = dtpDate.Value.ToString("yyyy-MM-dd"); cmd.Parameters.Add(p1);
                     var p2 = cmd.CreateParameter(); p2.ParameterName = "@Category"; p2.Value = txtCategory.Text; cmd.Parameters.Add(p2);
                     var p3 = cmd.CreateParameter(); p3.ParameterName = "@Amount"; p3.Value = amount; cmd.Parameters.Add(p3);
                     var p4 = cmd.CreateParameter(); p4.ParameterName = "@Description"; p4.Value = txtDescription.Text; cmd.Parameters.Add(p4);
+                    var p5 = cmd.CreateParameter(); p5.ParameterName = "@UserId"; p5.Value = (object)uid ?? DBNull.Value; cmd.Parameters.Add(p5);
                     conn.Open();
                     cmd.ExecuteNonQuery();
                 }

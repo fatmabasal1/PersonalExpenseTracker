@@ -4,6 +4,7 @@ using System.IO;
 using System.Reflection;
 using System.Security.Cryptography;
 using System.Text;
+using System.Data;
 
 namespace PersonalExpenseTracker
 {
@@ -32,6 +33,19 @@ namespace PersonalExpenseTracker
             if (connObj == null)
                 throw new InvalidOperationException("Failed to create SQLite connection instance.");
             connObj.ConnectionString = ConnectionString;
+
+            connObj.StateChange += (s, e) =>
+            {
+                if (e.CurrentState == ConnectionState.Open)
+                {
+                    using (var cmd = connObj.CreateCommand())
+                    {
+                        cmd.CommandText = "PRAGMA foreign_keys = ON;";
+                        cmd.ExecuteNonQuery();
+                    }
+                }
+            };
+
             return connObj;
         }
 
@@ -39,13 +53,19 @@ namespace PersonalExpenseTracker
         {
             if (!File.Exists(DbPath))
             {
-                // create empty file; provider will initialize
                 using (File.Create(DbPath)) { }
             }
 
             using (var conn = CreateConnection())
             {
                 conn.Open();
+
+                using (var fkCmd = conn.CreateCommand())
+                {
+                    fkCmd.CommandText = "PRAGMA foreign_keys = ON;";
+                    fkCmd.ExecuteNonQuery();
+                }
+
                 using (var cmd = conn.CreateCommand())
                 {
                     cmd.CommandText = @"CREATE TABLE IF NOT EXISTS Expenses(
@@ -53,7 +73,9 @@ namespace PersonalExpenseTracker
                         Date TEXT NOT NULL,
                         Category TEXT NOT NULL,
                         Amount REAL NOT NULL,
-                        Description TEXT
+                        Description TEXT,
+                        UserId INTEGER,
+                        FOREIGN KEY(UserId) REFERENCES Users(Id) ON DELETE CASCADE
                     );";
                     cmd.ExecuteNonQuery();
                 }
@@ -69,7 +91,64 @@ namespace PersonalExpenseTracker
                     cmd.ExecuteNonQuery();
                 }
 
-                // Ensure default admin user exists (username: admin, password: admin123)
+                using (var infoCmd = conn.CreateCommand())
+                {
+                    infoCmd.CommandText = "PRAGMA table_info('Expenses');";
+                    bool hasUserId = false;
+                    using (var reader = infoCmd.ExecuteReader())
+                    {
+                        while (reader.Read())
+                        {
+                            var name = Convert.ToString(reader["name"]);
+                            if (string.Equals(name, "UserId", StringComparison.OrdinalIgnoreCase))
+                            {
+                                hasUserId = true;
+                                break;
+                            }
+                        }
+                    }
+
+                    if (!hasUserId)
+                    {
+                        using (var tx = conn.BeginTransaction())
+                        {
+                            using (var c = conn.CreateCommand())
+                            {
+                                c.CommandText = @"CREATE TABLE IF NOT EXISTS Expenses_new(
+                                    Id INTEGER PRIMARY KEY AUTOINCREMENT,
+                                    Date TEXT NOT NULL,
+                                    Category TEXT NOT NULL,
+                                    Amount REAL NOT NULL,
+                                    Description TEXT,
+                                    UserId INTEGER,
+                                    FOREIGN KEY(UserId) REFERENCES Users(Id) ON DELETE CASCADE
+                                );";
+                                c.ExecuteNonQuery();
+                            }
+
+                            using (var c = conn.CreateCommand())
+                            {
+                                c.CommandText = "INSERT INTO Expenses_new (Id,Date,Category,Amount,Description) SELECT Id,Date,Category,Amount,Description FROM Expenses;";
+                                c.ExecuteNonQuery();
+                            }
+
+                            using (var c = conn.CreateCommand())
+                            {
+                                c.CommandText = "DROP TABLE Expenses;";
+                                c.ExecuteNonQuery();
+                            }
+
+                            using (var c = conn.CreateCommand())
+                            {
+                                c.CommandText = "ALTER TABLE Expenses_new RENAME TO Expenses;";
+                                c.ExecuteNonQuery();
+                            }
+
+                            tx.Commit();
+                        }
+                    }
+                }
+
                 using (var cmd = conn.CreateCommand())
                 {
                     cmd.CommandText = "SELECT COUNT(1) FROM Users WHERE Username = @u";
@@ -120,6 +199,78 @@ namespace PersonalExpenseTracker
                 }
             }
             return null;
+        }
+
+        public static int? GetUserId(string username)
+        {
+            using (var conn = CreateConnection())
+            using (var cmd = conn.CreateCommand())
+            {
+                cmd.CommandText = "SELECT Id FROM Users WHERE Username = @u";
+                var p = cmd.CreateParameter(); p.ParameterName = "@u"; p.Value = username; cmd.Parameters.Add(p);
+                conn.Open();
+                var val = cmd.ExecuteScalar();
+                if (val == null || val == DBNull.Value) return null;
+                return Convert.ToInt32(val);
+            }
+        }
+
+        public static DataTable GetAllUsers()
+        {
+            var dt = new DataTable();
+            using (var conn = CreateConnection())
+            using (var cmd = conn.CreateCommand())
+            {
+                cmd.CommandText = "SELECT Id, Username, Role FROM Users ORDER BY Username";
+                conn.Open();
+                using (var reader = cmd.ExecuteReader())
+                {
+                    dt.Load(reader);
+                }
+            }
+            return dt;
+        }
+
+        public static bool CreateUser(string username, string password, string role)
+        {
+            using (var conn = CreateConnection())
+            using (var cmd = conn.CreateCommand())
+            {
+                cmd.CommandText = "INSERT INTO Users (Username,PasswordHash,Role) VALUES (@u,@p,@r)";
+                var pu = cmd.CreateParameter(); pu.ParameterName = "@u"; pu.Value = username; cmd.Parameters.Add(pu);
+                var pp = cmd.CreateParameter(); pp.ParameterName = "@p"; pp.Value = HashPassword(password); cmd.Parameters.Add(pp);
+                var pr = cmd.CreateParameter(); pr.ParameterName = "@r"; pr.Value = role; cmd.Parameters.Add(pr);
+                conn.Open();
+                try
+                {
+                    cmd.ExecuteNonQuery();
+                    return true;
+                }
+                catch
+                {
+                    return false;
+                }
+            }
+        }
+
+        public static bool DeleteUser(int userId)
+        {
+            using (var conn = CreateConnection())
+            using (var cmd = conn.CreateCommand())
+            {
+                cmd.CommandText = "DELETE FROM Users WHERE Id = @id";
+                var p = cmd.CreateParameter(); p.ParameterName = "@id"; p.Value = userId; cmd.Parameters.Add(p);
+                conn.Open();
+                try
+                {
+                    var affected = cmd.ExecuteNonQuery();
+                    return affected > 0;
+                }
+                catch
+                {
+                    return false;
+                }
+            }
         }
     }
 }
